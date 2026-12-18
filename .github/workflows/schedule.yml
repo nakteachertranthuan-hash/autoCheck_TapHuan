@@ -1,0 +1,11 @@
+- name: Run check_courses.py
+        env:
+          TAPHUAN_USER: ${{ secrets.TAPHUAN_USER }}
+          TAPHUAN_PASS: ${{ secrets.TAPHUAN_PASS }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          LINK_LOGIN: ${{ secrets.LINK_LOGIN }}
+          LINK_CHECK: ${{ secrets.LINK_CHECK }}
+        run: python check_courses.py
