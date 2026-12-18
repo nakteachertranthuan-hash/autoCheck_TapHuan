@@ -1,11 +1,13 @@
 import os
 import sys
 import json
+import re
+from datetime import datetime, timedelta
 from html import escape
+
 import requests
 import gspread
 from google.oauth2.service_account import Credentials
-from datetime import datetime
 from playwright.sync_api import sync_playwright
 
 # Lấy thông tin bảo mật từ GitHub Secrets
@@ -19,6 +21,8 @@ GOOGLE_SHEET_ID = os.environ.get("GOOGLE_SHEET_ID")
 # Lấy 2 link từ Secrets (có giá trị dự phòng nếu thiếu)
 LINK_LOGIN = os.environ.get("LINK_LOGIN", "https://taphuan.csdl.edu.vn/user/login")
 LINK_CHECK = os.environ.get("LINK_CHECK", "https://taphuan.csdl.edu.vn/dashboard/in-progress-courses")
+SHEET_HEADERS = ["KhoaHoc", "NgayPhatHien", "NgayKetThuc", "TiLeHoc", "LanThongBaoCuoi", "STATUS"]
+NOTIFICATION_INTERVAL = timedelta(hours=24)
 
 
 def send_telegram(message: str) -> bool:
@@ -70,20 +74,152 @@ def get_worksheet():
     return client.open_by_key(GOOGLE_SHEET_ID).sheet1
 
 
-def load_seen_courses(worksheet) -> set:
-    """Đọc toàn bộ tên bài học đã lưu ở cột A (bỏ qua dòng tiêu đề hàng 1)."""
-    col_values = worksheet.col_values(1)
-    if len(col_values) <= 1:
-        return set()
-    return {name.strip() for name in col_values[1:] if name.strip()}
+def prepare_worksheet(worksheet):
+    headers = worksheet.row_values(1)
+    if headers[:len(SHEET_HEADERS)] != SHEET_HEADERS:
+        worksheet.update("A1:F1", [SHEET_HEADERS], value_input_option="USER_ENTERED")
 
 
-def save_new_courses_to_sheet(worksheet, new_courses: list):
-    """Ghi nối tiếp các bài học mới vào cuối bảng tính."""
-    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
-    rows_to_add = [[course, now_str] for course in new_courses]
-    worksheet.append_rows(rows_to_add, value_input_option="USER_ENTERED")
-    print(f"Đã ghi {len(rows_to_add)} dòng mới vào Google Sheets.")
+def load_course_rows(worksheet) -> dict:
+    """Load saved course data, keyed by course name."""
+    rows = worksheet.get_all_values()
+    return {
+        row[0].strip(): {"row_number": index, "values": row}
+        for index, row in enumerate(rows[1:], start=2)
+        if row and row[0].strip()
+    }
+
+
+def parse_deadline(text: str) -> str:
+    match = re.search(r"(\d{1,2})\s+tháng\s+(\d{1,2}),?\s+(\d{4})", text, re.IGNORECASE)
+    if match:
+        day, month, year = map(int, match.groups())
+        try:
+            return datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
+
+    match = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", text)
+    if match:
+        day, month, year = map(int, match.groups())
+        try:
+            return datetime(year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
+    return ""
+
+
+def parse_progress(text: str):
+    match = re.search(r"\b(\d{1,3})\s*%", text)
+    if not match:
+        return None
+    return min(int(match.group(1)), 100)
+
+
+def extract_courses(page) -> list:
+    """Extract course title, deadline and completion from each course card."""
+    return page.evaluate("""() => {
+        const titleSelector = ".course-title, .card-title, h3, h4, .module-name, .course-name";
+        const titleNodes = [...document.querySelectorAll(titleSelector)];
+        const seen = new Set();
+        return titleNodes.flatMap(node => {
+            const title = (node.innerText || "").replace(/\\s+/g, " ").trim();
+            if (title.length < 10 || seen.has(title)) return [];
+            seen.add(title);
+
+            let card = node;
+            let text = title;
+            for (let depth = 0; card && depth < 7; depth++, card = card.parentElement) {
+                const candidate = card.innerText || "";
+                if (/\\d{1,2}\\s+tháng\\s+\\d{1,2},?\\s+\\d{4}/i.test(candidate) &&
+                    /\\d{1,3}\\s*%/.test(candidate)) {
+                    text = candidate;
+                    break;
+                }
+            }
+            return [{ title, text }];
+        });
+    }""")
+
+
+def get_status(deadline: str, today=None) -> str:
+    if not deadline:
+        return ""
+    try:
+        end_date = datetime.strptime(deadline, "%Y-%m-%d").date()
+    except ValueError:
+        return ""
+    days_remaining = (end_date - (today or datetime.now().date())).days
+    if days_remaining <= 3:
+        return "RẤT GẤP"
+    if days_remaining <= 7:
+        return "GẤP"
+    return "BÌNH THƯỜNG"
+
+
+def should_notify(course: dict, saved: dict, now: datetime) -> bool:
+    if saved is None:
+        return True
+    progress = course["progress"]
+    if progress is None or progress >= 100:
+        return False
+    values = saved["values"]
+    last_notified = values[4] if len(values) > 4 else ""
+    if not last_notified:
+        return True
+    try:
+        notified_at = datetime.strptime(last_notified, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return True
+    return now - notified_at >= NOTIFICATION_INTERVAL
+
+
+def save_courses_to_sheet(worksheet, courses: list, saved_courses: dict, notified_names: set, now: datetime):
+    """Update course details while preserving first-discovered timestamps."""
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    new_rows = []
+    for course in courses:
+        name = course["title"]
+        deadline = course["deadline"]
+        progress = "" if course["progress"] is None else f'{course["progress"]}%'
+        last_notified = now_str if name in notified_names else ""
+        status = get_status(deadline, now.date())
+        saved = saved_courses.get(name)
+        if saved is None:
+            new_rows.append([name, now.strftime("%d/%m/%Y %H:%M"), deadline, progress, last_notified, status])
+            continue
+
+        values = saved["values"]
+        previous_notification = values[4] if len(values) > 4 else ""
+        if name not in notified_names:
+            last_notified = previous_notification
+        worksheet.update(
+            f"C{saved['row_number']}:F{saved['row_number']}",
+            [[deadline, progress, last_notified, status]],
+            value_input_option="USER_ENTERED",
+        )
+
+    if new_rows:
+        worksheet.append_rows(new_rows, value_input_option="USER_ENTERED")
+    print(f"Đã cập nhật {len(courses)} khóa học vào Google Sheets.")
+
+
+def build_notification(courses: list, now: datetime) -> str:
+    msg_lines = [f"🔔 <b>Có {len(courses)} khóa học cần theo dõi ({now.strftime('%d/%m/%Y %H:%M')}):</b>\n"]
+    for index, course in enumerate(courses, 1):
+        details = []
+        if course["deadline"]:
+            deadline = datetime.strptime(course["deadline"], "%Y-%m-%d").strftime("%d/%m/%Y")
+            details.append(f"Hạn: {deadline}")
+        if course["progress"] is not None:
+            details.append(f"Hoàn thành: {course['progress']}%")
+        if course["status"]:
+            details.append(f"STATUS: {course['status']}")
+        suffix = f" ({' | '.join(details)})" if details else ""
+        msg_lines.append(f"{index}. {escape(course['title'], quote=False)}{suffix}")
+    safe_link = escape(LINK_CHECK, quote=True).replace("&#x27;", "&#39;")
+    msg_lines.append(f"\n👉 <a href='{safe_link}'>Mở danh sách khóa học</a>")
+    return "\n".join(msg_lines)
 
 
 def main():
@@ -93,8 +229,9 @@ def main():
 
     try:
         worksheet = get_worksheet()
-        seen_courses = load_seen_courses(worksheet)
-        print(f"Đã tải {len(seen_courses)} bài học đã lưu từ Google Sheets.")
+        prepare_worksheet(worksheet)
+        saved_courses = load_course_rows(worksheet)
+        print(f"Đã tải {len(saved_courses)} khóa học đã lưu từ Google Sheets.")
     except Exception as e:
         print(f"Lỗi kết nối Google Sheets: {e}")
         send_telegram(f"⚠️ <b>Lỗi kết nối Google Sheets:</b>\n<code>{escape(str(e)[:200], quote=False)}</code>")
@@ -141,13 +278,19 @@ def main():
             page.wait_for_timeout(4000)  # Chờ danh sách khóa học load bằng JavaScript
 
             # Quét tiêu đề các khóa học trong trang in-progress-courses
-            items = page.locator(".course-title, .card-title, h3, h4, .module-name, .course-name").all_inner_texts()
-            for text in items:
-                clean_text = " ".join(text.split()).strip()
-                if len(clean_text) >= 10 and clean_text not in found_courses:
-                    found_courses.append(clean_text)
+            items = extract_courses(page)
+            found_titles = set()
+            for item in items:
+                title = " ".join(item["title"].split()).strip()
+                if title and title not in found_titles:
+                    found_titles.add(title)
+                    found_courses.append({
+                        "title": title,
+                        "deadline": parse_deadline(item["text"]),
+                        "progress": parse_progress(item["text"]),
+                    })
 
-            print(f"Tìm thấy {len(found_courses)} mục trên trang {LINK_CHECK}.")
+            print(f"Tìm thấy {len(found_courses)} khóa học trên trang {LINK_CHECK}.")
             page.screenshot(path="debug.png", full_page=True)
 
         except Exception as e:
@@ -158,25 +301,31 @@ def main():
         finally:
             browser.close()
 
-    # Bước 3: Lọc ra những khóa học CHƯA có trong Google Sheets
-    new_courses = [c for c in found_courses if c not in seen_courses]
+    now = datetime.now()
+    for course in found_courses:
+        saved = saved_courses.get(course["title"])
+        if saved:
+            values = saved["values"]
+            if not course["deadline"] and len(values) > 2:
+                course["deadline"] = parse_deadline(values[2])
+            if course["progress"] is None and len(values) > 3:
+                course["progress"] = parse_progress(values[3])
+        course["status"] = get_status(course["deadline"], now.date())
+    notifications = [
+        course for course in found_courses
+        if should_notify(course, saved_courses.get(course["title"]), now)
+    ]
+    if notifications and not send_telegram(build_notification(notifications, now)):
+        print("Không cập nhật Google Sheets vì gửi Telegram thất bại.")
+        sys.exit(1)
 
-    if new_courses:
-        now = datetime.now().strftime("%d/%m/%Y %H:%M")
-        msg_lines = [f"🔔 <b>Phát hiện {len(new_courses)} khóa học mới trên Tập huấn CSDL ({now}):</b>\n"]
-        for i, c in enumerate(new_courses, 1):
-            msg_lines.append(f"{i}. {escape(c, quote=False)}")
-        safe_link = escape(LINK_CHECK, quote=True).replace("&#x27;", "&#39;")
-        msg_lines.append(f"\n👉 <a href='{safe_link}'>Mở danh sách khóa học</a>")
-
-        if not send_telegram("\n".join(msg_lines)):
-            print("Không ghi khóa học vào Google Sheets vì gửi Telegram thất bại.")
-            sys.exit(1)
-
-        # Ghi vết trực tiếp vào Google Sheets
-        save_new_courses_to_sheet(worksheet, new_courses)
-    else:
-        print("Không có khóa học mới.")
+    save_courses_to_sheet(
+        worksheet,
+        found_courses,
+        saved_courses,
+        {course["title"] for course in notifications},
+        now,
+    )
 
 
 if __name__ == "__main__":
