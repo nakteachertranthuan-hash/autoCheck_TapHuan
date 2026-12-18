@@ -1,4 +1,30 @@
-- name: Run check_courses.py
+name: Quet Bai Hoc Tap Huan CSDL
+
+on:
+  schedule:
+    - cron: '0 0,12 * * *'
+  workflow_dispatch:
+
+jobs:
+  check-courses:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run check_courses.py
         env:
           TAPHUAN_USER: ${{ secrets.TAPHUAN_USER }}
           TAPHUAN_PASS: ${{ secrets.TAPHUAN_PASS }}
@@ -9,3 +35,11 @@
           LINK_LOGIN: ${{ secrets.LINK_LOGIN }}
           LINK_CHECK: ${{ secrets.LINK_CHECK }}
         run: python check_courses.py
+
+      - name: Save debug screenshot (if exists)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshot
+          path: debug.png
+          if-no-files-found: ignore
